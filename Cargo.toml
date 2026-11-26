@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/anti-bridge-core",
+    "crates/anti-bridge-cli",
+    "crates/anti-bridge-gui",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/fishuvn/anti-bridge"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
