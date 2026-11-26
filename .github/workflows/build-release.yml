@@ -86,23 +86,50 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Linux x64
-            os: ubuntu-latest
+          - label: Linux amd64
+            os: ubuntu-24.04
             platform: linux
-            arch: x64
+            arch: amd64
+            rust_target: x86_64-unknown-linux-gnu
+            native_test: true
             bundles: deb,appimage
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            rust_target: aarch64-unknown-linux-gnu
+            native_test: true
+            bundles: deb,appimage
+          - label: macOS amd64
+            os: macos-15
+            platform: macos
+            arch: amd64
+            rust_target: x86_64-apple-darwin
+            native_test: false
+            bundles: dmg
           - label: macOS arm64
             os: macos-15
             platform: macos
             arch: arm64
+            rust_target: aarch64-apple-darwin
+            native_test: true
             bundles: dmg
-          - label: Windows x64
+          - label: Windows amd64
             os: windows-latest
             platform: windows
-            arch: x64
+            arch: amd64
+            rust_target: x86_64-pc-windows-msvc
+            native_test: true
+            bundles: nsis
+          - label: Windows arm64
+            os: windows-11-arm
+            platform: windows
+            arch: arm64
+            rust_target: aarch64-pc-windows-msvc
+            native_test: true
             bundles: nsis
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -112,11 +139,20 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Setup Rust stable (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
       - name: Install Linux Tauri system libraries
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            build-essential \
+            curl \
+            wget \
+            file \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -140,28 +176,39 @@ jobs:
           '
 
       - name: Run Rust unit and E2E tests (anti-bridge-core)
-        run: cargo test -p anti-bridge-core -- --nocapture
+        if: matrix.native_test
+        run: cargo test -p anti-bridge-core --target ${{ matrix.rust_target }} -- --nocapture
 
-      - name: Build native Rust CLI binary
-        run: cargo build --release -p anti-bridge-cli
+      - name: Build native Rust CLI binary (${{ matrix.rust_target }})
+        run: cargo build --release -p anti-bridge-cli --target ${{ matrix.rust_target }}
 
-      - name: Verify compiled CLI --version and config command
+      - name: Verify compiled CLI binary
         shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          PLAT: ${{ matrix.platform }}
+          NATIVE_TEST: ${{ matrix.native_test }}
         run: |
-          if [ "${{ matrix.platform }}" = "windows" ]; then
-            ./target/release/anti-bridge.exe --version
-            ./target/release/anti-bridge.exe config > /dev/null
+          set -euo pipefail
+          BIN="target/${RUST_TARGET}/release/anti-bridge"
+          if [ "$PLAT" = "windows" ]; then
+            BIN="${BIN}.exe"
+          fi
+          test -f "$BIN"
+          if [ "$NATIVE_TEST" = "true" ]; then
+            "$BIN" --version
+            "$BIN" config > /dev/null
           else
-            ./target/release/anti-bridge --version
-            ./target/release/anti-bridge config > /dev/null
+            file "$BIN"
+            file "$BIN" | grep -qi "x86_64"
           fi
 
-      - name: Build native Tauri v2 GUI installer (${{ matrix.bundles }})
+      - name: Build native Tauri v2 GUI installer (${{ matrix.rust_target }} / ${{ matrix.bundles }})
         working-directory: crates/anti-bridge-gui
         env:
           NO_STRIP: ${{ matrix.platform == 'linux' && 'true' || '' }}
           APPIMAGE_EXTRACT_AND_RUN: ${{ matrix.platform == 'linux' && '1' || '' }}
-        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }}
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundles }}
 
       - name: Package CLI & GUI release assets
         shell: bash
@@ -169,28 +216,32 @@ jobs:
           REL_TAG: ${{ needs.plan.outputs.tag }}
           PLAT: ${{ matrix.platform }}
           ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
           mkdir -p dist
+          RELEASE_DIR="target/${RUST_TARGET}/release"
+          BUNDLE_DIR="${RELEASE_DIR}/bundle"
 
           # 1. Package standalone CLI binary
           if [ "$PLAT" = "windows" ]; then
-            cp target/release/anti-bridge.exe "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.exe"
-            powershell -Command "Compress-Archive -Force -Path 'target/release/anti-bridge.exe' -DestinationPath 'dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.zip'"
-            rm -f "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.exe"
+            powershell -Command "Compress-Archive -Force -Path '${RELEASE_DIR}/anti-bridge.exe' -DestinationPath 'dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.zip'"
           else
-            tar -czf "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.tar.gz" -C target/release anti-bridge
+            tar -czf "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.tar.gz" -C "${RELEASE_DIR}" anti-bridge
           fi
 
-          # 2. Collect Tauri GUI bundles
-          BUNDLE_DIR="target/release/bundle"
+          # 2. Collect Tauri GUI bundles (fail fast if any expected bundle is missing)
           if [ "$PLAT" = "linux" ]; then
-            find "$BUNDLE_DIR/deb" -maxdepth 2 -name '*.deb' -exec cp {} "dist/AntiBridge-${REL_TAG}-linux-${ARCH}.deb" \; || true
-            find "$BUNDLE_DIR/appimage" -maxdepth 2 -name '*.AppImage' -exec cp {} "dist/AntiBridge-${REL_TAG}-linux-${ARCH}.AppImage" \; || true
+            DEB_FILE="$(find "$BUNDLE_DIR/deb" -maxdepth 2 -name '*.deb' | head -n 1)"
+            APPIMAGE_FILE="$(find "$BUNDLE_DIR/appimage" -maxdepth 2 -name '*.AppImage' | head -n 1)"
+            test -n "$DEB_FILE" && cp "$DEB_FILE" "dist/AntiBridge-${REL_TAG}-linux-${ARCH}.deb"
+            test -n "$APPIMAGE_FILE" && cp "$APPIMAGE_FILE" "dist/AntiBridge-${REL_TAG}-linux-${ARCH}.AppImage"
           elif [ "$PLAT" = "macos" ]; then
-            find "$BUNDLE_DIR/dmg" -maxdepth 2 -name '*.dmg' -exec cp {} "dist/AntiBridge-${REL_TAG}-macos-${ARCH}.dmg" \; || true
+            DMG_FILE="$(find "$BUNDLE_DIR/dmg" -maxdepth 2 -name '*.dmg' | head -n 1)"
+            test -n "$DMG_FILE" && cp "$DMG_FILE" "dist/AntiBridge-${REL_TAG}-macos-${ARCH}.dmg"
           elif [ "$PLAT" = "windows" ]; then
-            find "$BUNDLE_DIR/nsis" -maxdepth 2 -name '*.exe' -exec cp {} "dist/AntiBridge-${REL_TAG}-windows-${ARCH}-setup.exe" \; || true
+            NSIS_FILE="$(find "$BUNDLE_DIR/nsis" -maxdepth 2 -name '*.exe' | head -n 1)"
+            test -n "$NSIS_FILE" && cp "$NSIS_FILE" "dist/AntiBridge-${REL_TAG}-windows-${ARCH}-setup.exe"
           fi
 
           ls -lh dist/

@@ -215,9 +215,9 @@ export function renderVietnameseChangelog({ tag, prevTag, commits, repoSlug = ''
 
   lines.push('## Gói tải xuống theo nền tảng & Hướng dẫn sử dụng');
   lines.push('');
-  lines.push('- **Windows (x64):** Tải bộ cài đặt GUI `.exe` (thu nhỏ xuống khay hệ thống Taskbar Tray) hoặc bản CLI độc lập `anti-bridge-cli-windows-x64.zip`.');
-  lines.push('- **macOS (Apple Silicon `arm64`):** Tải gói GUI `.dmg` (chạy nền trên Menu Bar, tự ẩn Dock khi thu nhỏ) hoặc bản CLI `anti-bridge-cli-macos-arm64.tar.gz`.');
-  lines.push('- **Linux (x64):** Tải gói GUI `.deb` / `.AppImage` (hỗ trợ System Tray) hoặc bản CLI `anti-bridge-cli-linux-x64.tar.gz`.');
+  lines.push('- **Windows (`amd64` & `arm64`):** Tải bộ cài đặt GUI `.exe` (`windows-amd64-setup.exe` / `windows-arm64-setup.exe`, thu nhỏ xuống khay hệ thống Taskbar Tray) hoặc bản CLI độc lập `anti-bridge-cli-*-windows-{amd64,arm64}.zip`.');
+  lines.push('- **macOS (`amd64` Intel & `arm64` Apple Silicon):** Tải gói GUI `.dmg` (`macos-amd64.dmg` / `macos-arm64.dmg`, chạy nền trên Menu Bar, tự ẩn Dock khi thu nhỏ) hoặc bản CLI `anti-bridge-cli-*-macos-{amd64,arm64}.tar.gz`.');
+  lines.push('- **Linux (`amd64` & `arm64`):** Tải gói GUI `.deb` / `.AppImage` (`linux-amd64` / `linux-arm64`, hỗ trợ System Tray) hoặc bản CLI `anti-bridge-cli-*-linux-{amd64,arm64}.tar.gz`.');
   lines.push('- **Ghép nối iPhone:** Mở AntiBridge GUI (hoặc chạy `./anti-bridge --workspace <thư-mục>`), sau đó mở **AntiRemote iOS -> Cài đặt -> Pair Remote Machine via QR** để quét mã QR.');
   lines.push('- **Kiểm tra toàn vẹn tệp:** Đối chiếu mã băm trong tệp `SHA256SUMS.txt` đính kèm.');
   lines.push('');
