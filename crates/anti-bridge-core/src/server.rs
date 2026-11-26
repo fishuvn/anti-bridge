@@ -1181,7 +1181,7 @@ mod tests {
         let win_dir = default_app_data_dir_for("windows", None, Some("C:\\Users\\Op\\AppData\\Roaming"), None, Path::new("C:\\Users\\Op"));
         assert!(win_dir.to_string_lossy().ends_with("AntiBridge"));
         let mac_dir = default_app_data_dir_for("macos", None, None, None, Path::new("/Users/op"));
-        assert!(mac_dir.to_string_lossy().ends_with("Application Support/AntiBridge"));
+        assert!(mac_dir.to_string_lossy().replace('\\', "/").ends_with("Application Support/AntiBridge"));
 
         let (cfg_path, saved_cfg) = save_app_config(&tmp.join("cfg"), AppConfig { port: 9191, start_minimized: true, ..AppConfig::default() }).unwrap();
         let (loaded_path, loaded_cfg) = load_app_config(&tmp.join("cfg"));
