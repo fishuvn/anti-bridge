@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AntiBridge — Antigravity Remote Bridge</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-logo" src="./logo.png" alt="AntiBridge logo" width="36" height="36" />
+        <div class="brand-meta">
+          <h1>AntiBridge</h1>
+          <p id="platform-caption" class="muted">Native Rust Remote Bridge</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="status-pill" class="status-pill stopped">Stopped</span>
+        <button id="btn-hide" type="button" class="btn secondary" title="Minimize to tray/menubar">Hide to Tray</button>
+        <button id="btn-quit" type="button" class="btn danger-ghost" title="Stop bridge and exit">Exit</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="AntiBridge Sections">
+      <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="overview">Status &amp; Pair</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="config">Configuration</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="logs">Activity Logs</button>
+    </nav>
+
+    <main class="content">
+      <div id="error-banner" class="banner error hidden" role="alert"></div>
+      <div id="toast-banner" class="banner info hidden" role="status"></div>
+
+      <section id="panel-overview" class="panel active" role="tabpanel">
+        <div class="overview-grid">
+          <div class="qr-column">
+            <div id="qr-frame" class="qr-frame">
+              <div class="qr-empty">Start bridge to generate QR code</div>
+            </div>
+            <div class="qr-actions">
+              <button id="btn-copy-uri" type="button" class="btn primary" disabled>Copy Pairing URI</button>
+              <button id="btn-mint-code" type="button" class="btn secondary" disabled>New Code</button>
+            </div>
+          </div>
+
+          <div class="details-column">
+            <div class="control-row">
+              <button id="btn-start" type="button" class="btn primary">Start Bridge</button>
+              <button id="btn-stop" type="button" class="btn secondary" disabled>Stop</button>
+              <button id="btn-restart" type="button" class="btn secondary" disabled>Restart</button>
+            </div>
+
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Endpoint</dt>
+                <dd id="kv-url" class="mono">—</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Pair Code</dt>
+                <dd id="kv-code" class="mono strong">—</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Adapter</dt>
+                <dd id="kv-adapter" class="mono">—</dd>
+              </div>
+              <div class="kv-row">
+                <dt>iOS Clients</dt>
+                <dd id="kv-clients" class="mono">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Config File</dt>
+                <dd id="kv-config-path" class="mono truncate">—</dd>
+              </div>
+            </dl>
+
+            <p class="hint">
+              Closing this window keeps AntiBridge running silently in your <span id="tray-name">Taskbar Tray</span>.
+              Use <strong>Exit</strong> here or <strong>Quit AntiBridge</strong> in the tray menu to stop completely.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-config" class="panel" role="tabpanel" hidden>
+        <form id="config-form" class="config-form">
+          <div class="form-grid">
+            <label class="field">
+              <span>Bind Host</span>
+              <input id="cfg-host" type="text" placeholder="0.0.0.0" required />
+            </label>
+
+            <label class="field">
+              <span>Port</span>
+              <input id="cfg-port" type="number" min="1" max="65535" required />
+            </label>
+
+            <label class="field">
+              <span>Display Name (shown on iPhone)</span>
+              <input id="cfg-name" type="text" required />
+            </label>
+
+            <label class="field">
+              <span>CLI Adapter</span>
+              <select id="cfg-adapter">
+                <option value="auto">Auto (use agy when installed, else mock)</option>
+                <option value="agy">Real Google Antigravity CLI (agy)</option>
+                <option value="mock">Simulated Adapter (mock)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-block">
+            <div class="block-header">
+              <span>Trusted Workspaces</span>
+              <button id="btn-add-workspace" type="button" class="btn secondary small">+ Add Folder</button>
+            </div>
+            <ul id="workspace-list" class="workspace-list"></ul>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <span>TLS Certificate (optional HTTPS)</span>
+              <div class="input-row">
+                <input id="cfg-tls-cert" type="text" placeholder="Path to cert.pem" />
+                <button id="btn-pick-cert" type="button" class="btn secondary small">Browse</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span>TLS Private Key (optional HTTPS)</span>
+              <div class="input-row">
+                <input id="cfg-tls-key" type="text" placeholder="Path to key.pem" />
+                <button id="btn-pick-key" type="button" class="btn secondary small">Browse</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="toggle-group">
+            <label class="checkbox-row">
+              <input id="cfg-autostart" type="checkbox" />
+              <span>Auto-start bridge server on app launch</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg-minimized" type="checkbox" />
+              <span>Start minimized in taskbar tray / menu bar</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg-skip-perms" type="checkbox" />
+              <span>Pass <code>--dangerously-skip-permissions</code> to headless <code>agy</code> runs</span>
+            </label>
+          </div>
+
+          <div class="form-footer">
+            <button id="btn-open-config-dir" type="button" class="btn secondary">Open Config Folder</button>
+            <button id="btn-save-config" type="submit" class="btn primary">Save &amp; Restart Bridge</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="panel-logs" class="panel" role="tabpanel" hidden>
+        <div class="block-header">
+          <span>Recent Bridge Activity</span>
+          <button id="btn-clear-logs" type="button" class="btn secondary small">Clear</button>
+        </div>
+        <div id="log-list" class="log-list mono" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
