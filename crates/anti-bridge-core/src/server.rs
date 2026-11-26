@@ -165,7 +165,7 @@ impl AppState {
 
 enum ShutdownTrigger {
     Http(tokio::sync::oneshot::Sender<()>),
-    Tls(axum_server::Handle),
+    Tls(axum_server::Handle<SocketAddr>),
 }
 
 pub struct BridgeHandle {
@@ -322,10 +322,12 @@ pub async fn start_bridge_server(options: BridgeOptions) -> Result<BridgeHandle,
     let router = build_router(state.clone());
 
     let (shutdown_trigger, task) = if let (Some(cfg), Some(std_listener)) = (tls_config, tls_std_listener) {
-        let handle = axum_server::Handle::new();
+        let handle = axum_server::Handle::<SocketAddr>::new();
         let handle_clone = handle.clone();
+        let tls_server = axum_server::from_tcp_rustls(std_listener, cfg)
+            .map_err(|e| format!("Failed to initialize TLS server: {e}"))?;
         let join = tokio::spawn(async move {
-            let _ = axum_server::from_tcp_rustls(std_listener, cfg)
+            let _ = tls_server
                 .handle(handle_clone)
                 .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                 .await;
@@ -926,6 +928,7 @@ mod tests {
     use crate::qr::{render_svg_qr, render_terminal_qr};
     use std::path::Path;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use uuid::Uuid;
 
     fn make_temp_dir(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("antibridge-rs-{name}-{}", Uuid::new_v4()));
