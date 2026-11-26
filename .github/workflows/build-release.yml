@@ -1,0 +1,243 @@
+name: Build Rust GUI & CLI + Auto Release (VI)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Tăng phiên bản tự động (auto / patch / minor / major)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      custom_tag:
+        description: 'Tag tuỳ chỉnh (ví dụ v1.2.0, để trống để tự tính)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antibridge-rust-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Compute Version & Validate Changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Compute next semantic version and generate Vietnamese changelog
+        id: version
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          INPUT_TAG: ${{ inputs.custom_tag || '' }}
+        run: |
+          EXPLICIT_TAG="$INPUT_TAG"
+          if [ -z "$EXPLICIT_TAG" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPLICIT_TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          mkdir -p dist
+          if [ -n "$EXPLICIT_TAG" ]; then
+            node .github/scripts/generate-vi-changelog.mjs \
+              --tag "$EXPLICIT_TAG" \
+              --out dist/release-notes-vi.md \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            node .github/scripts/generate-vi-changelog.mjs \
+              --bump "$INPUT_BUMP" \
+              --out dist/release-notes-vi.md \
+              --github-output "$GITHUB_OUTPUT"
+          fi
+          cat dist/release-notes-vi.md
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-notes
+          path: dist/release-notes-vi.md
+          retention-days: 14
+
+  build-matrix:
+    name: Test & Build (${{ matrix.label }})
+    needs: [plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            bundles: deb,appimage
+          - label: macOS arm64
+            os: macos-15
+            platform: macos
+            arch: arm64
+            bundles: dmg
+          - label: Windows x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            bundles: nsis
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Install Linux Tauri system libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+
+      - name: Stamp release version into Cargo.toml and tauri.conf.json
+        shell: bash
+        env:
+          REL_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.REL_VERSION;
+            const cargo = fs.readFileSync("Cargo.toml", "utf8").replace(/^version = "[^"]+"/m, `version = "${ver}"`);
+            fs.writeFileSync("Cargo.toml", cargo);
+            const tauri = JSON.parse(fs.readFileSync("crates/anti-bridge-gui/tauri.conf.json", "utf8"));
+            tauri.version = ver;
+            fs.writeFileSync("crates/anti-bridge-gui/tauri.conf.json", JSON.stringify(tauri, null, 2) + "\n");
+          '
+
+      - name: Run Rust unit and E2E tests (anti-bridge-core)
+        run: cargo test -p anti-bridge-core -- --nocapture
+
+      - name: Build native Rust CLI binary
+        run: cargo build --release -p anti-bridge-cli
+
+      - name: Verify compiled CLI --version and config command
+        shell: bash
+        run: |
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            ./target/release/anti-bridge.exe --version
+            ./target/release/anti-bridge.exe config > /dev/null
+          else
+            ./target/release/anti-bridge --version
+            ./target/release/anti-bridge config > /dev/null
+          fi
+
+      - name: Build native Tauri v2 GUI installer (${{ matrix.bundles }})
+        working-directory: crates/anti-bridge-gui
+        env:
+          NO_STRIP: ${{ matrix.platform == 'linux' && 'true' || '' }}
+          APPIMAGE_EXTRACT_AND_RUN: ${{ matrix.platform == 'linux' && '1' || '' }}
+        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }}
+
+      - name: Package CLI & GUI release assets
+        shell: bash
+        env:
+          REL_TAG: ${{ needs.plan.outputs.tag }}
+          PLAT: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 1. Package standalone CLI binary
+          if [ "$PLAT" = "windows" ]; then
+            cp target/release/anti-bridge.exe "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.exe"
+            powershell -Command "Compress-Archive -Force -Path 'target/release/anti-bridge.exe' -DestinationPath 'dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.zip'"
+            rm -f "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.exe"
+          else
+            tar -czf "dist/anti-bridge-cli-${REL_TAG}-${PLAT}-${ARCH}.tar.gz" -C target/release anti-bridge
+          fi
+
+          # 2. Collect Tauri GUI bundles
+          BUNDLE_DIR="target/release/bundle"
+          if [ "$PLAT" = "linux" ]; then
+            find "$BUNDLE_DIR/deb" -maxdepth 2 -name '*.deb' -exec cp {} "dist/AntiBridge-${REL_TAG}-linux-${ARCH}.deb" \; || true
+            find "$BUNDLE_DIR/appimage" -maxdepth 2 -name '*.AppImage' -exec cp {} "dist/AntiBridge-${REL_TAG}-linux-${ARCH}.AppImage" \; || true
+          elif [ "$PLAT" = "macos" ]; then
+            find "$BUNDLE_DIR/dmg" -maxdepth 2 -name '*.dmg' -exec cp {} "dist/AntiBridge-${REL_TAG}-macos-${ARCH}.dmg" \; || true
+          elif [ "$PLAT" = "windows" ]; then
+            find "$BUNDLE_DIR/nsis" -maxdepth 2 -name '*.exe' -exec cp {} "dist/AntiBridge-${REL_TAG}-windows-${ARCH}-setup.exe" \; || true
+          fi
+
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: assets-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 30
+
+  release:
+    name: Publish Multi-OS GitHub Release (Changelog Tiếng Việt)
+    needs: [plan, build-matrix]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+
+      - name: Assemble assets, compute SHA256SUMS.txt, and publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          cp artifacts/assets-*/* release-files/
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+          cat release-files/SHA256SUMS.txt
+
+          NOTES_FILE="artifacts/release-notes/release-notes-vi.md"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "AntiBridge ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE"
+            gh release upload "$RELEASE_TAG" release-files/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-files/* \
+              --target "$GITHUB_SHA" \
+              --title "AntiBridge ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
