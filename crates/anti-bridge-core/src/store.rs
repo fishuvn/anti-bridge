@@ -208,6 +208,7 @@ impl BridgeStore {
             workspace_id: workspace_id.to_string(),
             created_at: now.clone(),
             updated_at: now,
+            agy_conversation_id: None,
             messages: Vec::new(),
         };
         self.sessions.insert(detail.id.clone(), detail.clone());
@@ -221,6 +222,15 @@ impl BridgeStore {
     pub fn set_session_workspace(&mut self, session_id: &str, workspace_id: &str) {
         if let Some(s) = self.sessions.get_mut(session_id) {
             s.workspace_id = workspace_id.to_string();
+        }
+    }
+
+    pub fn set_session_conversation_id(&mut self, session_id: &str, conv_id: String) {
+        if conv_id.trim().is_empty() {
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.agy_conversation_id = Some(conv_id);
         }
     }
 

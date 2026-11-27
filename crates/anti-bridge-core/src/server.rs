@@ -15,21 +15,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::agy::{create_adapter, AdapterEvent, AgyAdapter, AgyProbe};
+use crate::agy::{
+    create_adapter, list_agy_models, AdapterEvent, AgyAdapter, AgyProbe, PromptRunOptions,
+};
 use crate::config::{
     build_pairing_uri, detect_advertise_host, generate_pairing_code, load_or_create_token,
     normalize_workspaces, AppConfig, BRIDGE_VERSION,
 };
 use crate::models::{
     now_iso, BridgeLogEntry, BridgeStartInfo, CreateSessionRequest, DaemonStatus,
-    DispatchMessageResponse, HealthResponse, HostStatus, PairingClaimRequest,
+    DispatchMessageResponse, HealthResponse, HostStatus, ModelOption, PairingClaimRequest,
     PairingClaimResponse, PairingCreateResponse, RemoteSettingsPatch, SendMessageRequest,
     WorkspaceInfo, WorkspaceRoot,
 };
 use crate::security::{
     constant_time_token_equal, extract_bearer_token, ApiError, RateLimiter,
 };
-use crate::settings::{read_remote_settings, update_remote_settings};
+use crate::settings::{effective_cli_overrides, read_remote_settings, update_remote_settings};
 use crate::store::{builtin_slash_commands, BridgeStore};
 use crate::workspace::{
     inspect_git_detail, inspect_git_summary, list_workspace_files, read_workspace_file,
@@ -96,6 +98,8 @@ struct AppState {
     ws_tx: broadcast::Sender<serde_json::Value>,
     ws_clients: AtomicUsize,
     started_at: Instant,
+    state_dir: PathBuf,
+    available_models: Vec<ModelOption>,
     agy_settings_path: Option<PathBuf>,
     mcp_config_path: Option<PathBuf>,
     on_log: Option<LogCallback>,
@@ -237,6 +241,20 @@ pub async fn start_bridge_server(options: BridgeOptions) -> Result<BridgeHandle,
     )
     .await;
     let initial_daemon = adapter.daemon_command("status").await;
+    let available_models = if matches!(adapter, AgyAdapter::Cli { .. }) && probe.installed {
+        list_agy_models(&probe.binary).await
+    } else {
+        vec![
+            ModelOption {
+                id: "gemini-4-neon-high".to_string(),
+                label: "Gemini 4 Neon (High)".to_string(),
+            },
+            ModelOption {
+                id: "gemini-3.8-flash-high".to_string(),
+                label: "Gemini 3.8 Flash (High)".to_string(),
+            },
+        ]
+    };
 
     let store = BridgeStore::load(
         if options.persist_sessions {
@@ -296,6 +314,8 @@ pub async fn start_bridge_server(options: BridgeOptions) -> Result<BridgeHandle,
         ws_tx,
         ws_clients: AtomicUsize::new(0),
         started_at: Instant::now(),
+        state_dir: options.state_dir,
+        available_models,
         agy_settings_path: options.agy_settings_path,
         mcp_config_path: options.mcp_config_path,
         on_log: options.on_log,
@@ -442,9 +462,11 @@ async fn handle_status(
 ) -> Result<Json<HostStatus>, ApiError> {
     state.require_auth(&headers, None)?;
     let settings = read_remote_settings(
+        &state.state_dir,
         state.agy_settings_path.as_deref(),
         &state.workspaces,
         state.mcp_config_path.as_deref(),
+        &state.available_models,
     );
     let daemon = state.daemon_status.lock().expect("daemon mutex").clone();
     let active_runs_count = state.store.lock().expect("store mutex").active_runs_count();
@@ -574,11 +596,12 @@ async fn handle_send_message(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let (ws_id, ws_path, user_msg, assistant_msg, run, cancel_rx) = {
+    let (ws_id, ws_path, existing_conv_id, user_msg, assistant_msg, run, cancel_rx) = {
         let mut store = state.store.lock().expect("store mutex");
         let session = store
             .get_session(&session_id)
             .ok_or_else(|| ApiError::not_found("Session not found"))?;
+        let existing_conv_id = session.agy_conversation_id.clone();
         let target_ws_id = body.workspace_id.as_deref().unwrap_or(&session.workspace_id);
         let ws = state
             .resolve_workspace(Some(target_ws_id))
@@ -596,7 +619,7 @@ async fn handle_send_message(
             .ok_or_else(|| ApiError::not_found("Session not found"))?;
         let (run, cancel_rx) = store.register_run(&session_id, &ws_id, &prompt, &assistant_msg.id);
         store.persist();
-        (ws_id, ws_path, user_msg, assistant_msg, run, cancel_rx)
+        (ws_id, ws_path, existing_conv_id, user_msg, assistant_msg, run, cancel_rx)
     };
 
     let _ = state.ws_tx.send(json!({
@@ -607,8 +630,20 @@ async fn handle_send_message(
         "prompt": prompt
     }));
 
+    let (model_override, agent_mode_override) = effective_cli_overrides(&state.state_dir);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AdapterEvent>();
-    state.adapter.spawn_prompt(prompt, slash_command, ws_path, cancel_rx, ev_tx);
+    state.adapter.spawn_prompt(
+        PromptRunOptions {
+            prompt,
+            slash_command,
+            workspace_path: ws_path,
+            conversation_id: existing_conv_id,
+            model_override,
+            agent_mode_override,
+        },
+        cancel_rx,
+        ev_tx,
+    );
 
     let state_clone = state.clone();
     let run_id = run.id.clone();
@@ -619,6 +654,11 @@ async fn handle_send_message(
     tokio::spawn(async move {
         while let Some(ev) = ev_rx.recv().await {
             match ev {
+                AdapterEvent::ConversationBound(conv_id) => {
+                    let mut store = state_clone.store.lock().expect("store mutex");
+                    store.set_session_conversation_id(&sess_id, conv_id);
+                    store.persist();
+                }
                 AdapterEvent::Delta(delta) => {
                     state_clone
                         .store
@@ -809,9 +849,11 @@ async fn handle_get_settings(
 ) -> Result<Json<crate::models::RemoteSettings>, ApiError> {
     state.require_auth(&headers, None)?;
     Ok(Json(read_remote_settings(
+        &state.state_dir,
         state.agy_settings_path.as_deref(),
         &state.workspaces,
         state.mcp_config_path.as_deref(),
+        &state.available_models,
     )))
 }
 
@@ -822,10 +864,12 @@ async fn handle_patch_settings(
 ) -> Result<Json<crate::models::RemoteSettings>, ApiError> {
     state.require_auth(&headers, None)?;
     let updated = update_remote_settings(
+        &state.state_dir,
         state.agy_settings_path.as_deref(),
         patch,
         &state.workspaces,
         state.mcp_config_path.as_deref(),
+        &state.available_models,
     )?;
     Ok(Json(updated))
 }
@@ -962,8 +1006,12 @@ mod tests {
             workspaces: vec![ws_dir.to_string_lossy().into_owned()],
             ..AppConfig::default()
         };
+        let agy_cfg_path = tmp.join("agy-settings.json");
+        let original_agy_cfg = "{\n  \"agentMode\": \"plan\",\n  \"model\": \"gemini-4-neon-high\",\n  \"colorScheme\": \"tokyo night\"\n}\n";
+        std::fs::write(&agy_cfg_path, original_agy_cfg).unwrap();
+
         let mut opts = BridgeOptions::from_config(cfg, tmp.join("state"));
-        opts.agy_settings_path = Some(tmp.join("agy-settings.json"));
+        opts.agy_settings_path = Some(agy_cfg_path.clone());
         opts.mcp_config_path = Some(ws_dir.join("mcp_config.json"));
 
         let handle = start_bridge_server(opts).await.expect("bridge start");
@@ -1138,7 +1186,7 @@ mod tests {
             assert_eq!(sym.status(), reqwest::StatusCode::FORBIDDEN);
         }
 
-        // 6. Settings patch validation & MCP secret redaction
+        // 6. Settings patch validation, read-only CLI config guarantee & MCP secret redaction
         let settings_text = client
             .get(format!("{base}/v1/settings"))
             .header("Authorization", &auth)
@@ -1154,6 +1202,27 @@ mod tests {
         let patched: crate::models::RemoteSettings = client
             .patch(format!("{base}/v1/settings"))
             .header("Authorization", &auth)
+            .json(&json!({ "selectedModel": "claude-opus-5-5-high", "agentMode": "accept-edits" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched.selected_model, "claude-opus-5-5-high");
+        assert_eq!(patched.agent_mode, "accept-edits");
+        assert_eq!(patched.cli_default_model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(patched.cli_agent_mode.as_deref(), Some("plan"));
+        assert!(patched.read_only_cli_config);
+
+        let (eff_model, eff_mode) = effective_cli_overrides(&tmp.join("state"));
+        assert_eq!(eff_model.as_deref(), Some("claude-opus-5-5-high"));
+        assert_eq!(eff_mode.as_deref(), Some("accept-edits"));
+
+        // Verify legacy PATCH payload still succeeds without mutating ~/.gemini/antigravity-cli/settings.json
+        let legacy_patched: crate::models::RemoteSettings = client
+            .patch(format!("{base}/v1/settings"))
+            .header("Authorization", &auth)
             .json(&json!({ "modelProvider": "vertex", "permissionMode": "strict" }))
             .send()
             .await
@@ -1161,13 +1230,19 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(patched.model_provider, "vertex");
-        assert_eq!(patched.permission_mode, "strict");
+        assert_eq!(legacy_patched.model_provider, "vertex");
+        assert_eq!(legacy_patched.permission_mode, "strict");
+
+        // Crucially, the host CLI settings.json MUST remain byte-for-byte identical!
+        assert_eq!(
+            std::fs::read_to_string(&agy_cfg_path).unwrap(),
+            original_agy_cfg
+        );
 
         let bad_patch = client
             .patch(format!("{base}/v1/settings"))
             .header("Authorization", &auth)
-            .json(&json!({ "permissionMode": "invalid" }))
+            .json(&json!({ "agentMode": "invalid" }))
             .send()
             .await
             .unwrap();

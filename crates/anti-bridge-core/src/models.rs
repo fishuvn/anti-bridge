@@ -101,6 +101,8 @@ pub struct SessionDetail {
     pub workspace_id: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_conversation_id: Option<String>,
     pub messages: Vec<ChatMessage>,
 }
 
@@ -227,21 +229,46 @@ pub struct MCPServerSummary {
     pub enabled: bool,
 }
 
+fn default_setting_value() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSettings {
     pub model_provider: String,
     pub permission_mode: String,
+    #[serde(default = "default_setting_value")]
+    pub selected_model: String,
+    #[serde(default)]
+    pub cli_default_model: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<ModelOption>,
+    #[serde(default = "default_setting_value")]
+    pub agent_mode: String,
+    #[serde(default)]
+    pub cli_agent_mode: Option<String>,
+    #[serde(default)]
+    pub read_only_cli_config: bool,
     pub trusted_workspaces: Vec<String>,
     pub mcp_servers: Vec<MCPServerSummary>,
     pub config_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSettingsPatch {
     pub model_provider: Option<String>,
     pub permission_mode: Option<String>,
+    pub selected_model: Option<String>,
+    pub agent_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
